@@ -3,7 +3,7 @@ FROM ghcr.io/open-meteo/open-meteo:1.8.0
 ENV REMOTE_DATA_DIRECTORY=https://openmeteo.s3.amazonaws.com/data/ \
     DATA_DIRECTORY=/tmp/openmeteo/ \
     CACHE_SIZE=128MB \
-    REMOTE_DATA_MAX_CONCURRENT_FETCHES=4 \
+    REMOTE_DATA_MAX_CONCURRENT_FETCHES=12 \
     REMOTE_DATA_PRELOAD_MAX_AGE_SECONDS=0
 
 ENTRYPOINT []

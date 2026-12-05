@@ -1,0 +1,89 @@
+name: Check low-memory weather backend
+on:
+  push:
+    branches: [codex/atmosfera-weather-check]
+permissions:
+  contents: read
+jobs:
+  open-meteo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Start the official forecast service with 512 MiB
+        run: |
+          docker run -d --name atmosfera-weather --cpus=.5 --memory=512m --memory-swap=512m \
+            -p 127.0.0.1:8080:8080 -v atmosfera-cache:/app/data \
+            -e REMOTE_DATA_DIRECTORY=https://openmeteo.s3.amazonaws.com/data/ \
+            -e CACHE_SIZE=128MB -e REMOTE_DATA_MAX_CONCURRENT_FETCHES=4 \
+            -e REMOTE_DATA_PRELOAD_MAX_AGE_SECONDS=0 \
+            ghcr.io/open-meteo/open-meteo:1.8.0
+          for i in $(seq 1 30); do
+            if curl --silent --output /dev/null --max-time 2 http://127.0.0.1:8080/; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Validate actual weather payloads
+        run: |
+          python3 - <<'PY'
+          import datetime as dates
+          import json, time
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+          
+          archive_day = (dates.date.today() - dates.timedelta(days=21)).isoformat()
+          coords = {'latitude': 55.7558, 'longitude': 37.6173, 'timezone': 'auto'}
+          
+          def read(endpoint, query):
+              url = f'http://127.0.0.1:8080/v1/{endpoint}?' + urlencode(query)
+              req = Request(url, headers={'Origin': 'https://ravettikeney-sudo.github.io'})
+              started = time.monotonic()
+              with urlopen(req, timeout=55) as response:
+                  result = json.load(response)
+                  return result, response.headers.get('Access-Control-Allow-Origin'), time.monotonic() - started
+          
+          def series(result, group, field):
+              return result.get(group, {}).get(field) or []
+          
+          checks = [
+              ('forecast', {**coords, 'forecast_days': 16,
+                            'current': 'temperature_2m,relative_humidity_2m,weather_code',
+                            'hourly': 'temperature_2m,weather_code,precipitation,wind_speed_10m',
+                            'daily': 'temperature_2m_max,temperature_2m_min,weather_code,precipitation_sum',
+                            'minutely_15': 'precipitation,snowfall',
+                            'forecast_minutely_15': 32},
+               'daily', 'temperature_2m_max', 16),
+              ('archive', {**coords, 'start_date': archive_day, 'end_date': archive_day,
+                           'daily': 'temperature_2m_max,temperature_2m_min,precipitation_sum'},
+               'daily', 'temperature_2m_max', 1),
+              ('air-quality', {**coords, 'hourly': 'pm2_5', 'forecast_days': 1},
+               'hourly', 'pm2_5', 12),
+              ('marine', {'latitude': 59.9, 'longitude': 28.4, 'hourly': 'wave_height', 'forecast_days': 1},
+               'hourly', 'wave_height', 4),
+              ('ensemble', {**coords, 'models':'gfs05', 'forecast_days':35,
+                            'daily':'temperature_2m_max,temperature_2m_min,precipitation_sum'},
+               'daily', 'temperature_2m_max', 30),
+          ]
+          errors = []
+          for endpoint, options, group, field, expected in checks:
+              try:
+                  result, origin, duration = read(endpoint, options)
+                  count = sum(value is not None for value in series(result, group, field))
+                  print(f'{endpoint}: {count}/{expected} usable values; {duration:.2f}s; CORS={origin}', flush=True)
+                  if count < expected:
+                      errors.append(f'{endpoint}: insufficient data')
+                  if origin not in ('*', 'https://ravettikeney-sudo.github.io'):
+                      errors.append(f'{endpoint}: missing CORS')
+              except (OSError, ValueError) as exc:
+                  details = exc.read(512).decode() if isinstance(exc, HTTPError) else str(exc)
+                  errors.append(f'{endpoint}: {details}')
+                  print(f'{endpoint}: {details}', flush=True)
+          if errors:
+              raise SystemExit('\n'.join(errors))
+          PY
+      - name: Record container status and peak-observation data
+        if: always()
+        run: |
+          docker inspect -f 'state={{.State.Status}} oom={{.State.OOMKilled}}' atmosfera-weather || true
+          docker stats --no-stream atmosfera-weather || true
+          docker logs --tail 50 atmosfera-weather || true

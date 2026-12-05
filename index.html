@@ -698,6 +698,22 @@ body.sheet-open:not(.sheet-min) .peek{display:none}
 
 <script>
 "use strict";
+const nativeWeatherApi = window.AtmApp?.weatherApi?.() || "";
+const nativeRadarFeed = window.AtmApp?.radarFeed?.() || "";
+const isRuStore = navigator.userAgent.includes("AtmosferaRuStore");
+const weatherHosts = {
+  "/v1/forecast": "https://api.open-meteo.com",
+  "/v1/air-quality": "https://air-quality-api.open-meteo.com",
+  "/v1/marine": "https://marine-api.open-meteo.com",
+  "/v1/search": "https://geocoding-api.open-meteo.com",
+  "/v1/ensemble": "https://ensemble-api.open-meteo.com",
+  "/v1/archive": "https://archive-api.open-meteo.com"
+};
+function weatherUrl(path){
+  const endpoint = path.split("?", 1)[0];
+  if(nativeWeatherApi && endpoint === "/v1/forecast") path += "&models=gfs_global";
+  return (nativeWeatherApi || weatherHosts[endpoint]) + path;
+}
 /* ================= helpers ================= */
 const $ = s => document.querySelector(s);
 const store = {
@@ -783,7 +799,7 @@ const OVERLAYS = {
   temps:  {name:"Температура в городах", sub:"Сейчас, в 90 городах мира", sw:"linear-gradient(90deg,#3f9de8,#8ee6b0,#ffd35c,#ff6a3d)", def:true},
   clouds: {name:"Облака сейчас", sub:"Вся планета без швов, спутники EUMETSAT, NOAA, JMA", sw:"linear-gradient(135deg,#e9eef5,#7d93ad 60%,#28344a)", def:false},
   ir:     {name:"Облака по высоте", sub:"Видно и ночью: белые — средние, голубые и сиреневые — высокие грозовые", sw:"linear-gradient(135deg,#fff,#7c8ea8 50%,#000)", def:false},
-  radar:  {name:"Радар осадков", sub:"Дождь и снег за последние 2 часа", sw:"linear-gradient(135deg,#38c172,#ffd35c 50%,#e8455c)", def:false},
+  radar:  {name:nativeRadarFeed ? "Осадки за последние 2 часа" : "Радар осадков", sub:nativeRadarFeed ? "Данные радаров, спутников и моделей" : "Дождь и снег за последние 2 часа", sw:"linear-gradient(135deg,#38c172,#ffd35c 50%,#e8455c)", def:false},
   precip: {name:"Осадки со спутника", sub:"Вся планета, NASA IMERG", sw:"linear-gradient(135deg,#2fa8ff,#7b5cff 50%,#ff4fa0)", def:false}
 };
 let base = store.get("base","sat");
@@ -894,16 +910,19 @@ function renderLayerUI(){
 }
 $("#layersBtn").onclick = () => { const p=$("#layers"); p.hidden=!p.hidden; $("#layersBtn").setAttribute("aria-expanded", !p.hidden); };
 
-/* ================= radar (RainViewer) ================= */
+/* ================= precipitation timeline ================= */
 let radar = {frames:[], idx:0, timer:null, loaded:false, loading:null};
 function loadRadar(){
   if(radar.loading) return radar.loading;
   radar.loading = (async () => {
-    const d = await getJSON("https://api.rainviewer.com/public/weather-maps.json");
-    radar.frames = (d.radar.past||[]).concat(d.radar.nowcast||[]);
-    radar.frames.forEach((f,i)=> addRaster("radar-"+i,{type:"raster",tiles:[`${d.host}${f.path}/256/{z}/{x}/{y}/2/1_1.png`],tileSize:256,maxzoom:7,attribution:"Радар © RainViewer"},{paint:{"raster-opacity":0,"raster-opacity-transition":{duration:0},"raster-fade-duration":0}}));
+    const d = await getJSON(nativeRadarFeed || "https://api.rainviewer.com/public/weather-maps.json");
+    const past = d.radar?.past || [];
+    radar.frames = past.concat(d.radar?.nowcast || []);
+    if (!radar.frames.length || !d.host) throw new Error("Нет кадров осадков");
+    const radarCredit = nativeRadarFeed ? '<a href="https://librewxr.net/">LibreWXR</a> · <a href="https://librewxr.net/terms">Источники</a> · Radar-DPC (Италия, <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>)' : '<a href="https://www.rainviewer.com/">RainViewer</a>';
+    radar.frames.forEach((f,i)=> addRaster("radar-"+i,{type:"raster",tiles:[`${d.host}${f.path}/256/{z}/{x}/{y}/2/1_1.png`],tileSize:256,maxzoom:nativeRadarFeed ? 10 : 7,attribution:radarCredit},{paint:{"raster-opacity":0,"raster-opacity-transition":{duration:0},"raster-fade-duration":0}}));
     radar.loaded = true;
-    radar.idx = (d.radar.past||[]).length-1;
+    radar.idx = Math.max(0, past.length-1);
     $("#frame").max = radar.frames.length-1;
   })().catch(e => { radar.loading = null; throw e; });
   return radar.loading;
@@ -939,7 +958,7 @@ async function showTemps(){
   if(!cityData || Date.now()-cityLoadedAt > 15*60*1000){
     try{
       const lat = CITIES.map(c=>c[1]).join(","), lon = CITIES.map(c=>c[2]).join(",");
-      const d = await getJSON(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code,is_day&timezone=auto`, 20000);
+      const d = await getJSON(weatherUrl(`/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code,is_day&timezone=auto`), 20000);
       cityData = (Array.isArray(d)?d:[d]).map((x,i)=>({name:CITIES[i][0], lat:CITIES[i][1], lon:CITIES[i][2], t:x.current.temperature_2m, code:x.current.weather_code}));
       cityLoadedAt = Date.now();
     }catch(e){ toast("Не удалось загрузить температуру городов. Обновите страницу чуть позже."); return; }
@@ -976,7 +995,11 @@ map.on("moveend", declutter);
 
 /* ================= place / weather ================= */
 let current = null, pin = null;
-async function reverseName(lat, lon){
+function placeNameOnMap(lat, lon){
+  const city = CITIES.find(([,cityLat,cityLon]) => Math.hypot(cityLat-lat, cityLon-lon) < .08);
+  return {name:city?.[0] || "Выбранная точка", sub:""};
+}
+async function deviceLocationName(lat, lon){
   try{
     const d = await getJSON(`https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=ru`, 8000, 2);
     const name = d.city || d.locality || d.principalSubdivision || d.countryName;
@@ -1013,7 +1036,8 @@ async function openPlace(lat, lon, meta={}){
   updateStar();
   $("#body").innerHTML = `<div class="loading">Загружаю погоду…</div>`;
   const token = current;
-  const namePromise = meta.name ? Promise.resolve({name:meta.name, sub:meta.sub||""}) : reverseName(lat,lon);
+  const namePromise = meta.name ? Promise.resolve({name:meta.name, sub:meta.sub||""})
+    : meta.deviceLocation ? deviceLocationName(lat,lon) : Promise.resolve(placeNameOnMap(lat,lon));
   namePromise.then(n => { if(current!==token) return; current.name=n.name; current.sub=n.sub; $("#placeName").textContent=n.name; $("#placeSub").textContent=n.sub; updateStar(); });
   try{
     const [w, aq, ex] = await Promise.all([fetchWeather(lat,lon), fetchAir(lat,lon).catch(()=>null), fetchExtras(lat,lon).catch(()=>({}))]);
@@ -1029,20 +1053,22 @@ async function openPlace(lat, lon, meta={}){
 }
 function fetchWeather(lat,lon){
   const cur="temperature_2m,relative_humidity_2m,apparent_temperature,dew_point_2m,is_day,precipitation,rain,showers,snowfall,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility,uv_index,snow_depth,cape";
-  const hourly="temperature_2m,apparent_temperature,precipitation_probability,precipitation,snowfall,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,pressure_msl,cloud_cover,is_day,relative_humidity_2m,soil_temperature_6cm,soil_moisture_3_to_9cm";
+  const soil = nativeWeatherApi ? "soil_temperature_0_to_10cm,soil_moisture_0_to_10cm" : "soil_temperature_6cm,soil_moisture_3_to_9cm";
+  const hourly="temperature_2m,apparent_temperature,precipitation_probability,precipitation,snowfall,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,pressure_msl,cloud_cover,is_day,relative_humidity_2m," + soil;
   const daily="weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,daylight_duration,uv_index_max,precipitation_sum,snowfall_sum,precipitation_hours,precipitation_probability_max,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant";
-  return getJSON(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=${cur}&hourly=${hourly}&daily=${daily}&minutely_15=precipitation,snowfall&forecast_minutely_15=32&past_minutely_15=1&timezone=auto&forecast_days=16&wind_speed_unit=ms`);
+  const url = weatherUrl(`/v1/forecast?latitude=${lat}&longitude=${lon}&current=${cur}&hourly=${hourly}&daily=${daily}&minutely_15=precipitation,snowfall&forecast_minutely_15=32&past_minutely_15=1&timezone=auto&forecast_days=16&wind_speed_unit=ms`);
+  return nativeWeatherApi ? getJSON(url, 55000, 2) : getJSON(url);
 }
 async function fetchExtras(lat,lon){
   const [y, m, kp] = await Promise.allSettled([
-    getJSON(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=temperature_2m&past_days=1&forecast_days=1&timezone=auto`, 10000, 2),
-    getJSON(`https://marine-api.open-meteo.com/v1/marine?latitude=${lat}&longitude=${lon}&current=sea_surface_temperature,wave_height&timezone=auto`, 8000, 1),
+    getJSON(weatherUrl(`/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=temperature_2m&past_days=1&forecast_days=1&timezone=auto`), 10000, 2),
+    getJSON(weatherUrl(`/v1/marine?latitude=${lat}&longitude=${lon}&current=sea_surface_temperature,wave_height&timezone=auto`), 8000, 1),
     getKp()
   ]);
   return {yday: y.value||null, marine: m.value||null, kp: kp.value||null};
 }
 function fetchAir(lat,lon){
-  return getJSON(`https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat}&longitude=${lon}&current=european_aqi,pm10,pm2_5,ozone,nitrogen_dioxide,carbon_monoxide,dust,alder_pollen,birch_pollen,grass_pollen,ragweed_pollen&timezone=auto`, 10000, 2);
+  return getJSON(weatherUrl(`/v1/air-quality?latitude=${lat}&longitude=${lon}&current=european_aqi,pm10,pm2_5,ozone,nitrogen_dioxide,carbon_monoxide,dust,alder_pollen,birch_pollen,grass_pollen,ragweed_pollen&timezone=auto`), nativeWeatherApi ? 20000 : 10000, 2);
 }
 
 /* ---- short-term precipitation story ("rain ends around 22:00") ---- */
@@ -1177,7 +1203,7 @@ function renderWeather(){
       ${pollen.length ? `<div style="margin-top:8px;color:var(--muted);font-size:13px">Пыльца, зёрен/м³: ${pollen.map(p=>`${p[0]} ${Math.round(p[1])}`).join(" · ")}</div>`:""}
     </div>`;
   }
-  html += `<div class="section" style="color:var(--muted);font-size:12px">Прогноз: модели ECMWF, GFS, ICON и другие через Open-Meteo. Предупреждения рассчитаны по прогнозу и не заменяют официальные.</div>`;
+  html += `<div class="section" style="color:var(--muted);font-size:12px">Прогноз: ${nativeWeatherApi ? "NOAA GFS через Open-Meteo" : "модели ECMWF, GFS, ICON и другие через Open-Meteo"}. Предупреждения рассчитаны по прогнозу и не заменяют официальные.</div>`;
   $("#body").innerHTML = html;
 
   $("#sky").dataset.sky = skyKind(w);
@@ -1344,7 +1370,9 @@ async function copyText(s){
   try{ const ta = document.createElement("textarea"); ta.value = s; ta.style.cssText = "position:fixed;opacity:0"; document.body.appendChild(ta); ta.select(); const ok = document.execCommand("copy"); ta.remove(); return ok; }catch(e){ return false; }
 }
 const APP_PAGE = APP_URL + "download/";
-const APP_TEXT = "Нашёл классное приложение погоды — «Атмосфера» 🌍 Живой 3D-глобус, радар дождя, прогноз на 16 дней и виджеты. Бесплатно и без рекламы. Скачать:";
+const APP_TEXT = isRuStore
+  ? "«Атмосфера» — прогноз погоды, интерактивный 3D-глобус, карта осадков и виджеты. Скачать:"
+  : "Нашёл классное приложение погоды — «Атмосфера» 🌍 Живой 3D-глобус, радар дождя, прогноз на 16 дней и виджеты. Бесплатно и без рекламы. Скачать:";
 let promoB64 = null;
 async function promoImage(){
   if(promoB64) return promoB64;
@@ -1575,7 +1603,7 @@ function hourlySVG(h, start, n, mode="temp"){
 }
 
 /* ================= «Погода на карте»: animated precipitation & cloud forecast ================= */
-const N = 13, HOURS = 5, CW = 256, EDGE = 40;
+const N = nativeWeatherApi ? 7 : 13, HOURS = 5, CW = 256, EDGE = 40;
 const wx = Object.assign({active:false, data:null, t:0, timer:null, canvas:null, ctx:null, img:null, center:null, extent:null, clouds:true, precip:true, wind:false, press:false, temp:false, radar:false, loading:false, offset:0}, store.get("wxLayers", {}));
 /* tileable value noise for cloud/rain texture */
 const NOISE = (()=>{
@@ -1610,7 +1638,9 @@ async function loadWxGridFresh(lat, lon){
   const ext = wxExtent(lat, lon), yN = mercY(ext.n), yS = mercY(ext.s);
   const lats=[], lons=[];
   for(let j=0;j<N;j++){ const la = invMercY(yN + (yS-yN)*j/(N-1)); for(let i=0;i<N;i++){ lats.push(la.toFixed(3)); lons.push((((ext.w + (ext.e-ext.w)*i/(N-1))+540)%360-180).toFixed(3)); } }
-  const d = await getJSON(`https://api.open-meteo.com/v1/forecast?latitude=${lats.join(",")}&longitude=${lons.join(",")}&hourly=precipitation,snowfall,cloud_cover,temperature_2m,wind_speed_10m,wind_direction_10m,pressure_msl,wind_speed_850hPa,wind_direction_850hPa&forecast_hours=${HOURS+2}&timezone=auto&wind_speed_unit=ms`, 25000);
+  const grid = nativeWeatherApi ? `&cell_selection=nearest&elevation=${lats.map(() => "nan").join(",")}` : "";
+  const url = weatherUrl(`/v1/forecast?latitude=${lats.join(",")}&longitude=${lons.join(",")}&hourly=precipitation,snowfall,cloud_cover,temperature_2m,wind_speed_10m,wind_direction_10m,pressure_msl,wind_speed_850hPa,wind_direction_850hPa&forecast_hours=${HOURS+2}&timezone=auto&wind_speed_unit=ms${grid}`);
+  const d = nativeWeatherApi ? await getJSON(url, 55000, 1) : await getJSON(url, 25000);
   const arr = Array.isArray(d) ? d : [d];
   const H = arr[0].hourly.time.length, sz = N*N;
   const P = new Float32Array(H*sz), Sn = new Float32Array(H*sz), C = new Float32Array(H*sz), Tt = new Float32Array(H*sz), U = new Float32Array(H*sz), V = new Float32Array(H*sz), Pr = new Float32Array(H*sz);
@@ -1818,7 +1848,14 @@ $("#wxRefresh").onclick = () => { const c = map.getCenter(); loadWxFor(c.lat, c.
   b.onclick = () => { setWxLayer(key, !wx[key]); b.setAttribute("aria-pressed", !!wx[key]); };
 });
 $("#lgWind").hidden = !wx.wind; $("#lgPress").hidden = !wx.press; $("#lgTemp").hidden = !wx.temp;
-$("#tgRadar").onclick = e => { wx.radar = !wx.radar; e.currentTarget.setAttribute("aria-pressed", wx.radar); showWxRadar(wx.radar); if(wx.radar) toast("Радар показывает, где осадки идут прямо сейчас. Покрытие есть не во всех странах."); };
+if(nativeRadarFeed) $("#tgRadar").textContent = "Последние осадки";
+$("#tgRadar").onclick = e => {
+  wx.radar = !wx.radar;
+  e.currentTarget.setAttribute("aria-pressed", wx.radar);
+  showWxRadar(wx.radar);
+  if(wx.radar) toast(nativeRadarFeed ? "Источники слоя: наземные радары, спутники и погодная модель."
+    : "Радар показывает недавние осадки. Покрытие есть не во всех странах.");
+};
 map.on("moveend", () => {
   if(!wx.active || !wx.extent || wx.loading) return;
   const c = map.getCenter(), e = wx.extent, hw = (e.e-e.w)/2, hh = (e.n-e.s)/2;
@@ -2049,7 +2086,7 @@ async function renderCities(){
   if($("#addCur")) $("#addCur").onclick = () => toggleSave();
   if(!favs.length) return;
   try{
-    const d = await getJSON(`https://api.open-meteo.com/v1/forecast?latitude=${favs.map(f=>f.lat.toFixed(3)).join(",")}&longitude=${favs.map(f=>f.lon.toFixed(3)).join(",")}&current=temperature_2m,weather_code,is_day&timezone=auto`, 12000);
+    const d = await getJSON(weatherUrl(`/v1/forecast?latitude=${favs.map(f=>f.lat.toFixed(3)).join(",")}&longitude=${favs.map(f=>f.lon.toFixed(3)).join(",")}&current=temperature_2m,weather_code,is_day&timezone=auto`), 12000);
     if(seq!==citySeq) return;
     (Array.isArray(d)?d:[d]).forEach((r,i)=>{ const t=$("#ct-"+i), c=$("#ci-"+i); if(t){ t.textContent = Tu(r.current.temperature_2m); t.classList.add("tc"); t.style.setProperty("--t", tColor(r.current.temperature_2m)); } if(c) c.innerHTML = icon(r.current.weather_code, r.current.is_day, 30); });
   }catch(e){ favs.forEach((f,i)=>{ const t=$("#ct-"+i); if(t) t.textContent="—"; }); }
@@ -2066,12 +2103,40 @@ $("#q").addEventListener("input", e => {
   if(q.length<2){ hideResults(); return; }
   sTimer=setTimeout(()=>search(q), 280);
 });
+const placeSearchCache = new Map();
+async function searchPlaces(query, count, timeout=10000, tries=3){
+  const name = encodeURIComponent(query);
+  if (!isRuStore) {
+    const result = await getJSON(weatherUrl(`/v1/search?name=${name}&count=${count}&language=ru&format=json`), timeout, tries);
+    return result.results || [];
+  }
+  const key = query.toLowerCase();
+  let request = placeSearchCache.get(key);
+  if (!request) {
+    request = getJSON(`https://photon.komoot.io/api/?q=${name}&limit=8&layer=city&layer=state&layer=country`, timeout, 1).then(data =>
+      (data.features || []).flatMap(({geometry, properties: p}) => {
+        const [longitude, latitude] = geometry?.coordinates || [];
+        if (!p?.name || !Number.isFinite(latitude) || !Number.isFinite(longitude)) return [];
+        const feature_code = p.type === "country" ? "PCLI" : p.type === "state" ? "ADM1" : "PPL";
+        return [{name:p.name, latitude, longitude, admin1:p.state, country:p.country, feature_code}];
+      }));
+    placeSearchCache.set(key, request);
+    if (placeSearchCache.size > 32) placeSearchCache.delete(placeSearchCache.keys().next().value);
+  }
+  try{ return (await request).slice(0, count); }
+  catch(e){
+    if (placeSearchCache.get(key) === request) placeSearchCache.delete(key);
+    const matching = CITIES.filter(([label]) => label.toLowerCase().startsWith(key));
+    if (!matching.length) throw e;
+    return matching.slice(0, count).map(([name, latitude, longitude]) => ({name, latitude, longitude}));
+  }
+}
 async function search(q){
   const seq = ++sSeq;
   try{
-    const d = await getJSON(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=8&language=ru&format=json`, 10000);
+    const items = await searchPlaces(q, 8);
     if(seq !== sSeq) return;
-    sItems = d.results || [];
+    sItems = items;
     const r=$("#results"); r.innerHTML="";
     if(!sItems.length){ r.innerHTML=`<button disabled>Ничего не найдено<small>Попробуйте другое написание</small></button>`; }
     sItems.forEach((it,i)=>{
@@ -2102,7 +2167,7 @@ $("#locate").onclick = () => {
   if(!navigator.geolocation){ toast("Браузер не умеет определять местоположение."); return; }
   toast("Определяю местоположение…");
   navigator.geolocation.getCurrentPosition(
-    p => openPlace(p.coords.latitude, p.coords.longitude, {zoom:8}),
+    p => openPlace(p.coords.latitude, p.coords.longitude, {zoom:8, deviceLocation:true}),
     () => toast("Нет доступа к местоположению. Разрешите его в настройках браузера или найдите город через поиск."),
     {enableHighAccuracy:true, timeout:10000});
 };
@@ -2146,7 +2211,8 @@ function renderSettings(){
     ${inApp ? `<div class="snote">Виджеты: долго нажмите на пустое место рабочего стола → «Виджеты» → «Атмосфера». Есть маленький, средний и большой с почасовым прогнозом. Показывают главный город.</div>`
             : `<a class="addcur" style="display:block;text-align:center;text-decoration:none" href="atmosfera.apk">Скачать приложение для Android</a><div class="snote">В приложении есть виджет на рабочий стол и уведомления о дожде и опасной погоде.</div>`}
     <button class="share-app" id="setShare">${SEND_IC}Рассказать друзьям о приложении</button>
-    <div class="snote">Данные: Open-Meteo (ECMWF, GFS, ICON), NASA GIBS, RainViewer, NOAA SWPC, OpenStreetMap.</div>`;
+    <div class="snote">Данные: <a href="https://open-meteo.com/" style="color:inherit">Open-Meteo</a> (ECMWF, GFS, ICON), NASA GIBS, ${nativeRadarFeed ? "LibreWXR" : "RainViewer"}, NOAA SWPC, <a href="https://www.openstreetmap.org/copyright" style="color:inherit">OpenStreetMap</a>${isRuStore ? ', поиск городов — <a href="https://photon.komoot.io/" style="color:inherit">Photon</a>' : ''}.</div>
+    <div class="snote"><a href="privacy/" style="color:inherit">Политика конфиденциальности</a></div>`;
   $("#setClose").onclick = closeSettings;
   $("#setShare").onclick = () => { closeSettings(); shareApp(); };
   box.querySelectorAll('[aria-label="Оформление"] button').forEach(b => b.onclick = () => { settings.theme = b.dataset.v; saveSettings(); applyTheme(); renderSettings(); });
@@ -2189,10 +2255,8 @@ async function peekLoad(){
   try{
     let hit = peek.cache.get(key);
     if(!hit || Date.now()-hit.at > 10*60*1000){
-      const [w, n] = await Promise.all([
-        getJSON(`https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(3)}&longitude=${lon.toFixed(3)}&current=temperature_2m,apparent_temperature,weather_code,is_day,precipitation,snowfall,wind_speed_10m,wind_gusts_10m,wind_direction_10m,pressure_msl&hourly=temperature_2m,weather_code,is_day,precipitation&minutely_15=precipitation,snowfall&forecast_minutely_15=32&past_minutely_15=1&forecast_hours=8&timezone=auto&wind_speed_unit=ms`, 12000, 2),
-        reverseName(lat, lon)
-      ]);
+      const w = await getJSON(weatherUrl(`/v1/forecast?latitude=${lat.toFixed(3)}&longitude=${lon.toFixed(3)}&current=temperature_2m,apparent_temperature,weather_code,is_day,precipitation,snowfall,wind_speed_10m,wind_gusts_10m,wind_direction_10m,pressure_msl&hourly=temperature_2m,weather_code,is_day,precipitation&minutely_15=precipitation,snowfall&forecast_minutely_15=32&past_minutely_15=1&forecast_hours=8&timezone=auto&wind_speed_unit=ms`), 12000, 2);
+      const n = placeNameOnMap(lat, lon);
       hit = {at:Date.now(), w, n, lat, lon}; peek.cache.set(key, hit);
       if(peek.cache.size > 60) peek.cache.delete(peek.cache.keys().next().value);
     }
@@ -2226,20 +2290,27 @@ async function showMonth(){
   body.innerHTML = `<div class="mhead"><button class="qbtn" id="mBack">← Назад</button><b>Прогноз на месяц</b></div><div class="loading">Считаю прогноз на 35 дней…</div>`;
   $("#mBack").onclick = () => renderWeather();
   body.scrollTop = 0;
+  const seasonal = isRuStore && Boolean(nativeWeatherApi);
+  const longForecastSource = seasonal ? "ECMWF EC46" : "31 варианту модели GFS";
+  const endpoint = seasonal ? "/v1/seasonal" : "/v1/ensemble";
+  const model = seasonal ? "ecmwf_ec46_ensemble_mean" : "gfs05";
+  const fields = "temperature_2m_max,temperature_2m_min,precipitation_sum" + (seasonal ? ",weather_code" : "");
   let ens = null;
-  try{ ens = await getJSON(`https://ensemble-api.open-meteo.com/v1/ensemble?latitude=${current.lat}&longitude=${current.lon}&models=gfs05&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&forecast_days=35&timezone=auto`, 20000, 2); }
+  try{ ens = await getJSON(weatherUrl(`${endpoint}?latitude=${token.lat}&longitude=${token.lon}&models=${model}&daily=${fields}&forecast_days=35&timezone=auto`), 20000, 2); }
   catch(e){ ens = null; }
   if(current !== token || !$("#mBack")) return;
   const d = w.daily, days = [];
   d.time.forEach((t,i) => days.push({t, code:d.weather_code[i], hi:d.temperature_2m_max[i], lo:d.temperature_2m_min[i], p:d.precipitation_sum[i]||0, prob:d.precipitation_probability_max[i], approx:false}));
-  if(ens?.daily){
+  if(ens?.daily?.time?.length){
     const e = ens.daily, mean = (base, i) => { let s=0, n=0; for(const k in e) if(k===base || k.startsWith(base+"_member")){ const v=e[k][i]; if(v!=null){ s+=v; n++; } } return n ? s/n : null; };
     const wetShare = i => { let wet=0, n=0; for(const k in e) if(k==="precipitation_sum" || k.startsWith("precipitation_sum_member")){ const v=e[k][i]; if(v!=null){ n++; if(v>=1) wet++; } } return n ? Math.round(wet/n*100) : null; };
     e.time.forEach((t,i) => {
       if(t <= days[days.length-1].t) return;
-      const hi = mean("temperature_2m_max", i), lo = mean("temperature_2m_min", i), prob = wetShare(i), p = mean("precipitation_sum", i)||0;
+      const hi = mean("temperature_2m_max", i), lo = mean("temperature_2m_min", i), p = mean("precipitation_sum", i);
+      if (hi == null && lo == null && p == null) return;
       const snow = hi!=null && hi < 1;
-      const code = prob>=60 ? (snow?73:63) : prob>=35 ? (snow?71:61) : prob>=20 ? 3 : 2;
+      const prob = seasonal ? null : wetShare(i);
+      const code = seasonal ? e.weather_code?.[i] ?? null : prob == null ? null : prob>=60 ? (snow?73:63) : prob>=35 ? (snow?71:61) : prob>=20 ? 3 : 2;
       days.push({t, code, hi, lo, p, prob, approx:true});
     });
   }
@@ -2248,7 +2319,7 @@ async function showMonth(){
     const dt = new Date(x.t+"T12:00:00");
     return `<div class="mc${x.approx?" approx":""}${dt.getDay()%6===0?" we":""}" title="${esc((WMO[x.code]||["—"])[0])}${x.prob!=null?`, осадки ${x.prob}%`:""}">
       <span class="md">${dt.getDate()}${dt.getDate()===1||x===days[0]?` <small>${MON[dt.getMonth()]}</small>`:""}</span>
-      ${icon(x.code, 1, 24)}
+      ${x.code == null ? "—" : icon(x.code, 1, 24)}
       <b ${tcs(x.hi)}>${Tu(x.hi)}</b><small ${tcs(x.lo)}>${Tu(x.lo)}</small>
       ${x.prob!=null ? `<i class="mp" style="width:${clamp(x.prob,0,100)}%"></i>` : ""}
     </div>`;
@@ -2259,7 +2330,9 @@ async function showMonth(){
   body.innerHTML = `<div class="mhead"><button class="qbtn" id="mBack">← Назад</button><b>Прогноз на ${days.length} дней</b></div>
     <div class="answer"><b>Коротко о месяце</b>Самый тёплый день — ${fmtD(hiDay.t)} (до ${Tu(hiDay.hi)}), самый холодный — ${fmtD(loDay.t)} (до ${Tu(loDay.lo)}). Дней с осадками: около ${wet}.</div>
     <div class="mgrid" role="grid">${["Пн","Вт","Ср","Чт","Пт","Сб","Вс"].map(x=>`<div class="mw">${x}</div>`).join("")}${cells.join("")}</div>
-    <div class="snote">Полоска внизу дня — вероятность осадков. Первые ${d.time.length} дней — основной прогноз; дальше (бледные клетки) — ориентировочно, по 31 варианту модели GFS${ens?"":" (сейчас недоступно)"}.</div>`;
+    <div class="snote">Полоска внизу дня — вероятность осадков. ${days.length > d.time.length
+      ? `Первые ${d.time.length} дней — основной прогноз. Бледные клетки — ориентировочный прогноз по ${longForecastSource}.`
+      : "Данные на более поздние даты пока недоступны."}</div>`;
   $("#mBack").onclick = () => renderWeather();
 }
 
@@ -2656,7 +2729,7 @@ function moreCells(w, ex){
   out.push(run && run.b - run.a >= 2 ? cell("Сушка белья на улице", `${h.time[run.a].slice(11,16)}–${h.time[run.b+1]?.slice(11,16) || h.time[run.b].slice(11,16)}${h.time[run.a].slice(0,10) !== c.time.slice(0,10) ? " завтра" : ""}`, "сухо, без осадков, влажность невысокая")
     : cell("Сушка белья на улице", "лучше дома", "в ближайшие сутки влажно или возможны осадки"));
   /* garden: soil */
-  const sT = at(h.soil_temperature_6cm, i0), sM = at(h.soil_moisture_3_to_9cm, i0);
+  const sT = at(h.soil_temperature_0_to_10cm ?? h.soil_temperature_6cm, i0), sM = at(h.soil_moisture_0_to_10cm ?? h.soil_moisture_3_to_9cm, i0);
   if(sT != null){
     let r3 = 0; for(let i = 0; i < 3; i++) r3 += d.precipitation_sum[i] || 0;
     const val = sT < 2 ? "почва холодная" : (sM != null && sM < 0.2 && r3 < 5) ? "нужен полив" : "полив не нужен";
@@ -2690,9 +2763,8 @@ function showCompare(){
     tm = setTimeout(async () => {
       const my = ++seq;
       try{
-        const d = await getJSON(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=6&language=ru&format=json`, 10000);
+        const items = await searchPlaces(q, 6);
         if(my !== seq) return;
-        const items = d.results || [];
         $("#cmpRes").innerHTML = items.length ? items.map((it,i)=>`<button data-i="${i}">${esc(it.name)}<small>${esc([it.admin1, it.country].filter(Boolean).join(", "))}</small></button>`).join("") : `<div class="snote">Ничего не найдено. Попробуйте другое написание.</div>`;
         $("#cmpRes").querySelectorAll("[data-i]").forEach(b => b.onclick = () => { const it = items[+b.dataset.i]; runCompare(A, {lat:it.latitude, lon:it.longitude, name:it.name, sub:[it.admin1, it.country].filter(Boolean).join(", ")}); });
       }catch(err){ $("#cmpRes").innerHTML = `<div class="snote">Поиск не ответил. Попробуйте ещё раз.</div>`; }
@@ -2757,7 +2829,7 @@ async function showHistory(){
   const prog = () => { const l = body.querySelector(".loading"); if(l) l.textContent = `Загружаю погоду за ${years.length} лет… ${Math.round(done/years.length*100)}%`; };
   const one = async y => {
     const dte = `${y}-${md}`;
-    try{ const a = await getJSON(`https://archive-api.open-meteo.com/v1/archive?latitude=${current.lat.toFixed(3)}&longitude=${current.lon.toFixed(3)}&start_date=${dte}&end_date=${dte}&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=auto`, 20000, 2);
+    try{ const a = await getJSON(weatherUrl(`/v1/archive?latitude=${current.lat.toFixed(3)}&longitude=${current.lon.toFixed(3)}&start_date=${dte}&end_date=${dte}&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=auto`), 20000, 2);
       const D = a.daily; if(D?.temperature_2m_max?.[0] != null) rows.push({y, hi:D.temperature_2m_max[0], lo:D.temperature_2m_min[0], p:D.precipitation_sum[0]||0}); }
     catch(e){ failed++; }
     done++; prog();
@@ -2845,8 +2917,12 @@ function cityVariants(w){
 async function findCity(w){
   for(const v of cityVariants(w)){
     try{
-      const d = await getJSON(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(v)}&count=5&language=ru&format=json`, 8000, 1);
-      const r = (d.results||[]).filter(x => x.name.toLowerCase() === v.toLowerCase()).sort((a,b) => (b.population||0) - (a.population||0))[0];
+      const results = await searchPlaces(v, 5, 8000, 1);
+      const r = results.filter(x => x.name.toLowerCase() === v.toLowerCase()).sort((a,b) => (b.population||0) - (a.population||0))[0];
+      if (isRuStore && !r) {
+        const city = CITIES.find(([name]) => name.toLowerCase() === v.toLowerCase());
+        if (city) return {name:city[0], latitude:city[1], longitude:city[2]};
+      }
       if(r) return r;
     }catch(e){}
   }
@@ -2931,8 +3007,8 @@ function renderRoute(){
     let t = null;
     $(inp).oninput = e => { rt[key] = null; clearTimeout(t); const q = e.target.value.trim(); if(q.length < 2){ $(sug).hidden = true; return; }
       t = setTimeout(async () => {
-        try{ const d = await getJSON(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=6&language=ru&format=json`, 8000, 1);
-          const res = d.results || []; $(sug).innerHTML = res.length ? "" : `<button disabled>Ничего не найдено</button>`;
+        try{ const res = await searchPlaces(q, 6, 8000, 1);
+          $(sug).innerHTML = res.length ? "" : `<button disabled>Ничего не найдено</button>`;
           res.forEach(r => { const b = document.createElement("button"); b.innerHTML = `${esc(r.name)} <small>${esc([r.admin1, r.country].filter(Boolean).join(", "))}</small>`;
             b.onclick = () => { rt[key] = {lat:r.latitude, lon:r.longitude, name:r.name}; $(inp).value = r.name; $(sug).hidden = true; }; $(sug).appendChild(b); });
           $(sug).hidden = false; }catch(e){}
@@ -2963,10 +3039,10 @@ async function buildRoute(){
   const total = cum[cum.length-1] || 1, n = clamp(Math.round(total/45000) + 2, 4, 14), S = [];
   for(let k = 0; k < n; k++){ const target = total*k/(n-1); let j = cum.findIndex(c => c >= target); if(j < 0) j = geom.length-1; S.push({j, pt:geom[j], eta: dep + dur*1000*(cum[j]/total)}); }
   let wx;
-  try{ wx = await getJSON(`https://api.open-meteo.com/v1/forecast?latitude=${S.map(s=>s.pt[1].toFixed(3)).join(",")}&longitude=${S.map(s=>s.pt[0].toFixed(3)).join(",")}&hourly=temperature_2m,precipitation,snowfall,weather_code,wind_gusts_10m,visibility&forecast_days=3&timezone=GMT&wind_speed_unit=ms`, 20000, 2); }
+  try{ wx = await getJSON(weatherUrl(`/v1/forecast?latitude=${S.map(s=>s.pt[1].toFixed(3)).join(",")}&longitude=${S.map(s=>s.pt[0].toFixed(3)).join(",")}&hourly=temperature_2m,precipitation,snowfall,weather_code,wind_gusts_10m,visibility&forecast_days=3&timezone=GMT&wind_speed_unit=ms`), 20000, 2); }
   catch(e){ out.innerHTML = `<div class="err">Не удалось получить прогноз для маршрута. Попробуйте позже.</div>`; return; }
   const arr = Array.isArray(wx) ? wx : [wx];
-  const names = await Promise.all(S.map((s,k) => k === 0 ? Promise.resolve({name:f.name}) : k === n-1 ? Promise.resolve({name:t.name}) : reverseName(s.pt[1], s.pt[0]).catch(() => ({name:""}))));
+  const names = S.map((s,k) => k === 0 ? {name:f.name} : k === n-1 ? {name:t.name} : placeNameOnMap(s.pt[1], s.pt[0]));
   S.forEach((s,k) => {
     const h = arr[k].hourly, t0 = Date.parse(h.time[0]+":00Z"), i = clamp(Math.round((s.eta - t0)/3600e3), 0, h.time.length-1);
     const T = h.temperature_2m[i], P = h.precipitation[i]||0, Sn = h.snowfall[i]||0, code = h.weather_code[i], G = h.wind_gusts_10m[i]||0, V = h.visibility?.[i];
@@ -3217,18 +3293,20 @@ setInterval(() => {
 }, 20*60*1000);
 
 /* =====================================================================
-   One coarse world grid (every 12°): wind for the animation, storms
+   Coarse world grid: wind for the animation, storms
    ===================================================================== */
-const GSTEP = 12, GLON = 30, GLAT = 13;  /* lon -180..168, lat -72..72 */
+const GSTEP = nativeWeatherApi ? 24 : 12, GLON = 360/GSTEP, GLAT = 144/GSTEP + 1;
 const globe = {g:null, loading:null};
 async function loadGlobe(){
   if(globe.g && Date.now() - globe.g.at < 3*3600e3) return globe.g;
-  try{ const c = JSON.parse(localStorage.getItem("atm:globe") || "null"); if(c && Date.now() - c.at < 3*3600e3){ globe.g = c; return c; } }catch(e){}
+  try{ const c = JSON.parse(localStorage.getItem("atm:globe") || "null"); if(c?.U?.length === GLON*GLAT && Date.now() - c.at < 3*3600e3){ globe.g = c; return c; } }catch(e){}
   if(globe.loading) return globe.loading;
   globe.loading = (async () => {
     const lats = [], lons = [];
     for(let j = 0; j < GLAT; j++) for(let i = 0; i < GLON; i++){ lats.push(-72 + j*GSTEP); lons.push(-180 + i*GSTEP); }
-    const d = await getJSON(`https://api.open-meteo.com/v1/forecast?latitude=${lats.join(",")}&longitude=${lons.join(",")}&current=wind_speed_10m,wind_direction_10m,weather_code,temperature_2m&wind_speed_unit=ms`, 30000, 2);
+    const grid = nativeWeatherApi ? `&cell_selection=nearest&elevation=${lats.map(() => "nan").join(",")}` : "";
+    const url = weatherUrl(`/v1/forecast?latitude=${lats.join(",")}&longitude=${lons.join(",")}&current=wind_speed_10m,wind_direction_10m,weather_code,temperature_2m&wind_speed_unit=ms${grid}`);
+    const d = nativeWeatherApi ? await getJSON(url, 55000, 1) : await getJSON(url, 30000, 2);
     const arr = Array.isArray(d) ? d : [d], U = [], V = [], C = [], T = [];
     arr.forEach(r => { const c = r.current, s = c.wind_speed_10m || 0, a = (c.wind_direction_10m || 0)*Math.PI/180;
       U.push(+(-s*Math.sin(a)).toFixed(2)); V.push(+(-s*Math.cos(a)).toFixed(2)); C.push(c.weather_code); T.push(c.temperature_2m); });
@@ -3333,7 +3411,7 @@ let recCache = null;
 async function recordsData(){
   if(recCache && Date.now() - recCache.at < 3600e3) return recCache.v;
   const P = CITIES.concat(EXTREMES);
-  const d = await getJSON(`https://api.open-meteo.com/v1/forecast?latitude=${P.map(p=>p[1]).join(",")}&longitude=${P.map(p=>p[2]).join(",")}&current=temperature_2m,weather_code,precipitation,wind_gusts_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,wind_gusts_10m_max&forecast_days=1&timezone=auto&wind_speed_unit=ms`, 30000, 2);
+  const d = await getJSON(weatherUrl(`/v1/forecast?latitude=${P.map(p=>p[1]).join(",")}&longitude=${P.map(p=>p[2]).join(",")}&current=temperature_2m,weather_code,precipitation,wind_gusts_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,wind_gusts_10m_max&forecast_days=1&timezone=auto&wind_speed_unit=ms`), 30000, 2);
   const v = (Array.isArray(d) ? d : [d]).map((r, i) => ({name:P[i][0], lat:P[i][1], lon:P[i][2], t:r.current.temperature_2m, code:r.current.weather_code, pr:r.current.precipitation || 0, gust:r.current.wind_gusts_10m || 0,
     hi:r.daily.temperature_2m_max[0], lo:r.daily.temperature_2m_min[0], prSum:r.daily.precipitation_sum[0] || 0, gustMax:r.daily.wind_gusts_10m_max[0] || 0}));
   recCache = {at:Date.now(), v}; return v;
@@ -3445,6 +3523,7 @@ function playIntro(target, done){
 
 map.on("load", () => {
   buildMapLayers(); renderLayerUI(); renderFavs(); syncApp();
+  window.AtmApp?.showBanner?.();
   if(!favs.length) setTimeout(() => peekUpdate(true), 1200);
   seasonApply();
   const qp = new URLSearchParams(location.search), qlat = parseFloat(qp.get("lat")), qlon = parseFloat(qp.get("lon"));

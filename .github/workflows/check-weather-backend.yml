@@ -9,9 +9,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Start the official forecast service with 512 MiB
+      - name: Start the official forecast service with 512 MiB and 0.3 vCPU
         run: |
-          docker run -d --name atmosfera-weather --cpus=.5 --memory=512m --memory-swap=512m \
+          docker run -d --name atmosfera-weather --cpus=.3 --memory=512m --memory-swap=512m \
             -p 127.0.0.1:8080:8080 -v atmosfera-cache:/app/data \
             -e REMOTE_DATA_DIRECTORY=https://openmeteo.s3.amazonaws.com/data/ \
             -e CACHE_SIZE=128MB -e REMOTE_DATA_MAX_CONCURRENT_FETCHES=4 \
@@ -53,6 +53,14 @@ jobs:
                             'minutely_15': 'precipitation,snowfall',
                             'forecast_minutely_15': 32},
                'daily', 'temperature_2m_max', 16),
+              ('forecast', {**coords, 'latitude': 53.9, 'longitude': 27.56, 'models': 'gfs_global',
+                            'forecast_days': 16,
+                            'current': 'temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_gusts_10m,pressure_msl',
+                            'hourly': 'temperature_2m,weather_code,precipitation,wind_speed_10m,visibility',
+                            'daily': 'temperature_2m_max,temperature_2m_min,weather_code,precipitation_sum',
+                            'minutely_15': 'precipitation,snowfall',
+                            'forecast_minutely_15': 32},
+               'daily', 'temperature_2m_max', 16),
               ('archive', {**coords, 'start_date': archive_day, 'end_date': archive_day,
                            'daily': 'temperature_2m_max,temperature_2m_min,precipitation_sum'},
                'daily', 'temperature_2m_max', 1),
@@ -60,9 +68,9 @@ jobs:
                'hourly', 'pm2_5', 12),
               ('marine', {'latitude': 59.9, 'longitude': 28.4, 'hourly': 'wave_height', 'forecast_days': 1},
                'hourly', 'wave_height', 4),
-              ('ensemble', {**coords, 'models':'gfs05', 'forecast_days':35,
-                            'daily':'temperature_2m_max,temperature_2m_min,precipitation_sum'},
-               'daily', 'temperature_2m_max', 30),
+              ('seasonal', {**coords, 'models':'ecmwf_ec46_ensemble_mean', 'forecast_days':35,
+                            'daily':'temperature_2m_max,temperature_2m_min,precipitation_sum,weather_code'},
+               'daily', 'temperature_2m_max', 35),
           ]
           errors = []
           for endpoint, options, group, field, expected in checks:
@@ -70,6 +78,12 @@ jobs:
                   result, origin, duration = read(endpoint, options)
                   count = sum(value is not None for value in series(result, group, field))
                   print(f'{endpoint}: {count}/{expected} usable values; {duration:.2f}s; CORS={origin}', flush=True)
+                  if endpoint == 'seasonal':
+                      for extra in ('temperature_2m_min', 'precipitation_sum', 'weather_code'):
+                          present = sum(value is not None for value in series(result, group, extra))
+                          print(f'EC46 {extra}: {present} values', flush=True)
+                          if extra != 'weather_code' and present < expected:
+                              errors.append(f'EC46: insufficient {extra}')
                   if count < expected:
                       errors.append(f'{endpoint}: insufficient data')
                   if origin not in ('*', 'https://ravettikeney-sudo.github.io'):
